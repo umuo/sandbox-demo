@@ -72,6 +72,8 @@ class SandboxExecutionBudgetTest {
         assertThrows(
                 NullPointerException.class, () -> SandboxClient.builder().executionBudget(null));
         assertSame(
+                SandboxExecutionBudget.sharedDefault(), SandboxClient.create().executionBudget());
+        assertSame(
                 SandboxClient.create().executionBudget(), SandboxClient.create().executionBudget());
         assertEquals(32, SandboxClient.create().executionBudget().limit());
     }

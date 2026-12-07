@@ -211,4 +211,39 @@ class SandboxClientTest {
         assertEquals(io.github.sandboxdemo.api.SandboxErrorCode.POLICY_UNSUPPORTED, error.code());
         assertFalse(executed.get());
     }
+
+    @Test
+    void clientBuilderRejectsConflictingWindowsHomeAndCustomBackend() {
+        SandboxRunner fake =
+                new SandboxRunner() {
+                    @Override
+                    public String backendName() {
+                        return "custom-test";
+                    }
+
+                    @Override
+                    public SandboxResult execute(SandboxRequest request) {
+                        throw new AssertionError("unused");
+                    }
+                };
+        SandboxCapabilities capabilities =
+                new SandboxCapabilities(
+                        SandboxPlatform.current(),
+                        fake.backendName(),
+                        io.github.sandboxdemo.core.Java8.setOf(ReadPolicy.DECLARED_ONLY),
+                        io.github.sandboxdemo.core.Java8.setOf(NetworkPolicy.DENY),
+                        false);
+
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        SandboxClient.builder()
+                                .windowsProductionHome(
+                                        java.nio.file.Paths.get("target", "win-home"))
+                                .backend(
+                                        fake,
+                                        capabilities,
+                                        () -> new SandboxRuntimeStatus(capabilities, true, "ok"))
+                                .build());
+    }
 }

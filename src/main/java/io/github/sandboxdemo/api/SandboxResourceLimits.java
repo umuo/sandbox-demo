@@ -2,6 +2,9 @@ package io.github.sandboxdemo.api;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 
 /** 逐请求硬限制。0 表示未请求该维度，不表示后端无限制；不支持的非零维度必须拒绝。 内存为进程树总提交内存，CPU 为进程树累计 CPU 时间，磁盘涵盖全部可写根及私有 temp。 */
 public final class SandboxResourceLimits {
@@ -39,6 +42,28 @@ public final class SandboxResourceLimits {
         return diskBytes;
     }
 
+    /** Memory limit in bytes when configured. */
+    public OptionalLong memoryLimitBytes() {
+        return memoryBytes == 0 ? OptionalLong.empty() : OptionalLong.of(memoryBytes);
+    }
+
+    /** Active process-count limit when configured. */
+    public OptionalInt maxProcesses() {
+        return processes == 0 ? OptionalInt.empty() : OptionalInt.of(processes);
+    }
+
+    /** Cumulative CPU time limit when configured. */
+    public Optional<Duration> cpuTimeLimit() {
+        return cpuTimeMillis == 0
+                ? Optional.empty()
+                : Optional.of(Duration.ofMillis(cpuTimeMillis));
+    }
+
+    /** Disk write limit in bytes when configured. */
+    public OptionalLong diskLimitBytes() {
+        return diskBytes == 0 ? OptionalLong.empty() : OptionalLong.of(diskBytes);
+    }
+
     public boolean isEmpty() {
         return memoryBytes == 0 && processes == 0 && cpuTimeMillis == 0 && diskBytes == 0;
     }
@@ -54,6 +79,11 @@ public final class SandboxResourceLimits {
             return this;
         }
 
+        /** Sets the committed memory limit in mebibytes (MiB). */
+        public Builder memoryMiB(long mebibytes) {
+            return memoryBytes(mebibytesToBytes(mebibytes, "memory"));
+        }
+
         public Builder processes(int maximum) {
             processes = (int) positive(maximum);
             return this;
@@ -62,6 +92,21 @@ public final class SandboxResourceLimits {
         public Builder diskBytes(long bytes) {
             diskBytes = positive(bytes);
             return this;
+        }
+
+        /** Sets the disk write limit in mebibytes (MiB). */
+        public Builder diskMiB(long mebibytes) {
+            return diskBytes(mebibytesToBytes(mebibytes, "disk"));
+        }
+
+        private static long mebibytesToBytes(long mebibytes, String kind) {
+            positive(mebibytes);
+            try {
+                return Math.multiplyExact(mebibytes, 1024L * 1024L);
+            } catch (ArithmeticException overflow) {
+                throw new IllegalArgumentException(
+                        kind + " limit overflows 64-bit bytes: " + mebibytes + " MiB", overflow);
+            }
         }
 
         public Builder cpuTime(Duration duration) {

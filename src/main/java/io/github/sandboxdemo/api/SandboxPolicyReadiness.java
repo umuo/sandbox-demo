@@ -50,6 +50,13 @@ public final class SandboxPolicyReadiness {
         return requiredIsolation;
     }
 
+    /** Minimum required isolation level, or empty when no isolation requirement was configured. */
+    public Optional<SandboxIsolationLevel> minimumIsolation() {
+        return requiredIsolation == SandboxIsolationLevel.UNKNOWN
+                ? Optional.empty()
+                : Optional.of(requiredIsolation);
+    }
+
     public boolean ready() {
         return error == null;
     }

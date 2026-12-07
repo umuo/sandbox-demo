@@ -96,7 +96,7 @@ public final class SandboxRequest {
                 stderrCharset,
                 stdoutCharsetAuto,
                 stderrCharsetAuto,
-                SandboxEnvironment.legacy(),
+                SandboxEnvironment.defaultAllowlist(),
                 null);
     }
 
@@ -221,6 +221,20 @@ public final class SandboxRequest {
         return stderrCharsetAuto;
     }
 
+    /** Structured stdout decoding configuration. */
+    public SandboxOutputCharset stdoutOutputCharset() {
+        return stdoutCharsetAuto
+                ? SandboxOutputCharset.autoDetect(stdoutCharset)
+                : SandboxOutputCharset.fixed(stdoutCharset);
+    }
+
+    /** Structured stderr decoding configuration. */
+    public SandboxOutputCharset stderrOutputCharset() {
+        return stderrCharsetAuto
+                ? SandboxOutputCharset.autoDetect(stderrCharset)
+                : SandboxOutputCharset.fixed(stderrCharset);
+    }
+
     /** Starts an Agent-friendly builder without inserting a shell implicitly. */
     public static Builder builder(Path workingDirectory, String executable) {
         return new Builder(workingDirectory, new CommandSpec(executable, Collections.emptyList()));
@@ -229,6 +243,20 @@ public final class SandboxRequest {
     /** Starts an Agent-friendly builder from an existing command specification. */
     public static Builder builder(Path workingDirectory, CommandSpec command) {
         return new Builder(workingDirectory, command);
+    }
+
+    /**
+     * Starts a request builder from a reusable {@link SandboxPolicy}, allowing per-request
+     * environment, stdin, output options, callbacks, and overrides without mutating the source
+     * policy.
+     */
+    public static Builder builder(SandboxPolicy policy, CommandSpec command) {
+        return new Builder(policy, command);
+    }
+
+    /** Starts a request builder from a reusable {@link SandboxPolicy} and executable path. */
+    public static Builder builder(SandboxPolicy policy, String executable) {
+        return new Builder(policy, new CommandSpec(executable, Collections.emptyList()));
     }
 
     private static void validateEnvironmentEntry(String name, String value) {
@@ -269,7 +297,7 @@ public final class SandboxRequest {
     /** Fluent builder that combines command, policy and explicit environment configuration. */
     public static final class Builder {
 
-        private SandboxEnvironment executionEnvironment = SandboxEnvironment.legacy();
+        private SandboxEnvironment executionEnvironment = SandboxEnvironment.defaultAllowlist();
         private Path privateTempParent;
         private final SandboxPolicy.Builder policy;
         private final String executable;
@@ -287,7 +315,13 @@ public final class SandboxRequest {
 
         private Builder(Path workingDirectory, CommandSpec command) {
             this.policy = SandboxPolicy.builder(workingDirectory);
-            this.executable = command.executable();
+            this.executable = Objects.requireNonNull(command, "command").executable();
+            this.arguments = new ArrayList<>(command.arguments());
+        }
+
+        private Builder(SandboxPolicy policy, CommandSpec command) {
+            this.policy = Objects.requireNonNull(policy, "policy").toBuilder();
+            this.executable = Objects.requireNonNull(command, "command").executable();
             this.arguments = new ArrayList<>(command.arguments());
         }
 
@@ -307,6 +341,36 @@ public final class SandboxRequest {
 
         public Builder executionEnvironment(SandboxEnvironment configuration) {
             this.executionEnvironment = Objects.requireNonNull(configuration, "configuration");
+            return this;
+        }
+
+        /** Clearer alias for {@link #executionEnvironment(SandboxEnvironment)}. */
+        public Builder environmentPolicy(SandboxEnvironment configuration) {
+            return executionEnvironment(configuration);
+        }
+
+        /**
+         * Enables strict environment mode using only the given fixed host toolchain directories.
+         */
+        public Builder strictEnvironment(Path... toolDirectories) {
+            return executionEnvironment(SandboxEnvironment.strict(toolDirectories));
+        }
+
+        /**
+         * Convenience helper for strict environment mode: allowlists {@code name} in the active
+         * strict {@link SandboxEnvironment} and sets its value in a single call.
+         *
+         * @throws IllegalStateException if strict environment mode has not been enabled first
+         */
+        public Builder allowEnvironmentVariable(String name, String value) {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(value, "value");
+            if (!executionEnvironment.isStrict()) {
+                throw new IllegalStateException(
+                        "allowEnvironmentVariable requires a strict SandboxEnvironment");
+            }
+            this.executionEnvironment = executionEnvironment.allowVariable(name);
+            this.environment.put(name, value);
             return this;
         }
 
@@ -343,35 +407,85 @@ public final class SandboxRequest {
                             .getBytes(StandardCharsets.UTF_8));
         }
 
-        /** Registers a real-time consumer for raw standard output bytes. */
+        /**
+         * Registers a real-time consumer for raw standard output bytes. Prefer {@link
+         * #addStdoutConsumer(Consumer)} to make additive registration explicit.
+         */
         public Builder stdoutConsumer(Consumer<byte[]> stdoutConsumer) {
-            if (stdoutConsumer == null) {
-                return this;
-            }
+            return addStdoutConsumer(stdoutConsumer);
+        }
+
+        /** Appends a real-time consumer for raw standard output bytes. */
+        public Builder addStdoutConsumer(Consumer<byte[]> stdoutConsumer) {
+            Objects.requireNonNull(stdoutConsumer, "stdoutConsumer");
             this.stdoutConsumer = combineByteConsumers(this.stdoutConsumer, stdoutConsumer);
             return this;
         }
 
-        /** Registers a real-time consumer for raw standard error bytes. */
+        /**
+         * Registers a real-time consumer for raw standard error bytes. Prefer {@link
+         * #addStderrConsumer(Consumer)} to make additive registration explicit.
+         */
         public Builder stderrConsumer(Consumer<byte[]> stderrConsumer) {
-            if (stderrConsumer == null) {
-                return this;
-            }
+            return addStderrConsumer(stderrConsumer);
+        }
+
+        /** Appends a real-time consumer for raw standard error bytes. */
+        public Builder addStderrConsumer(Consumer<byte[]> stderrConsumer) {
+            Objects.requireNonNull(stderrConsumer, "stderrConsumer");
             this.stderrConsumer = combineByteConsumers(this.stderrConsumer, stderrConsumer);
             return this;
         }
 
-        /** Registers a real-time stdout text consumer (UTF-8 unless configured otherwise). */
+        /**
+         * Registers a real-time stdout text consumer (UTF-8 unless configured otherwise). Prefer
+         * {@link #addStdoutTextConsumer(Consumer)} to make additive registration explicit.
+         */
         public Builder stdoutTextConsumer(Consumer<String> stdoutTextConsumer) {
+            return addStdoutTextConsumer(stdoutTextConsumer);
+        }
+
+        /** Appends a real-time stdout text consumer. */
+        public Builder addStdoutTextConsumer(Consumer<String> stdoutTextConsumer) {
             Objects.requireNonNull(stdoutTextConsumer, "stdoutTextConsumer");
             this.stdoutTextConsumer = combineConsumers(this.stdoutTextConsumer, stdoutTextConsumer);
             return this;
         }
 
-        /** Registers a real-time stderr text consumer (UTF-8 unless configured otherwise). */
+        /**
+         * Registers a real-time stderr text consumer (UTF-8 unless configured otherwise). Prefer
+         * {@link #addStderrTextConsumer(Consumer)} to make additive registration explicit.
+         */
         public Builder stderrTextConsumer(Consumer<String> stderrTextConsumer) {
+            return addStderrTextConsumer(stderrTextConsumer);
+        }
+
+        /** Appends a real-time stderr text consumer. */
+        public Builder addStderrTextConsumer(Consumer<String> stderrTextConsumer) {
             Objects.requireNonNull(stderrTextConsumer, "stderrTextConsumer");
             this.stderrTextConsumer = combineConsumers(this.stderrTextConsumer, stderrTextConsumer);
+            return this;
+        }
+
+        /** Sets the structured decoding charset for both stdout and stderr text callbacks. */
+        public Builder outputCharset(SandboxOutputCharset charset) {
+            Objects.requireNonNull(charset, "charset");
+            return stdoutCharset(charset).stderrCharset(charset);
+        }
+
+        /** Sets the structured decoding charset for stdout text callbacks. */
+        public Builder stdoutCharset(SandboxOutputCharset charset) {
+            Objects.requireNonNull(charset, "charset");
+            this.stdoutCharset = charset.effectiveCharset();
+            this.stdoutCharsetAuto = charset.isAutoDetect();
+            return this;
+        }
+
+        /** Sets the structured decoding charset for stderr text callbacks. */
+        public Builder stderrCharset(SandboxOutputCharset charset) {
+            Objects.requireNonNull(charset, "charset");
+            this.stderrCharset = charset.effectiveCharset();
+            this.stderrCharsetAuto = charset.isAutoDetect();
             return this;
         }
 
@@ -427,14 +541,74 @@ public final class SandboxRequest {
             return this;
         }
 
-        /** Registers a structured {@link SandboxOutputListener} for stdout and stderr streaming. */
-        public Builder outputListener(SandboxOutputListener listener) {
-            Objects.requireNonNull(listener, "listener");
-            stdoutConsumer(listener::onStdout);
-            stdoutTextConsumer(listener::onStdoutText);
-            stderrConsumer(listener::onStderr);
-            stderrTextConsumer(listener::onStderrText);
+        /**
+         * Applies structured output limits, charset, and streaming callbacks; unset options
+         * preserve existing policy/request defaults.
+         */
+        public Builder output(SandboxOutputOptions options) {
+            Objects.requireNonNull(options, "options");
+            options.maxBytesPerStream().ifPresent(this::maxBytesPerStream);
+            if (options.unlimitedTotalBytes()) {
+                unlimitedTotalOutput();
+            } else {
+                options.maxTotalBytes().ifPresent(this::maxTotalOutputBytes);
+            }
+            options.onLimit().ifPresent(this::onOutputLimit);
+            options.callbackMode().ifPresent(this::outputCallbackMode);
+            options.stdoutCharset().ifPresent(this::stdoutCharset);
+            options.stderrCharset().ifPresent(this::stderrCharset);
+            options.stdoutConsumers().forEach(this::addStdoutConsumer);
+            options.stderrConsumers().forEach(this::addStderrConsumer);
+            options.stdoutTextConsumers().forEach(this::addStdoutTextConsumer);
+            options.stderrTextConsumers().forEach(this::addStderrTextConsumer);
+            options.listeners().forEach(this::addOutputListener);
             return this;
+        }
+
+        /** Configures structured output options using an inline builder customizer. */
+        public Builder output(Consumer<SandboxOutputOptions.Builder> customizer) {
+            Objects.requireNonNull(customizer, "customizer");
+            SandboxOutputOptions.Builder builder = SandboxOutputOptions.builder();
+            customizer.accept(builder);
+            return output(builder.build());
+        }
+
+        /**
+         * Registers a structured {@link SandboxOutputListener} for stdout and stderr streaming.
+         * Only overridden listener methods are attached so unused streams avoid extra copying or
+         * text decoding. Prefer {@link #addOutputListener(SandboxOutputListener)} to make additive
+         * registration explicit.
+         */
+        public Builder outputListener(SandboxOutputListener listener) {
+            return addOutputListener(listener);
+        }
+
+        /** Appends a {@link SandboxOutputListener}, registering only its overridden callbacks. */
+        public Builder addOutputListener(SandboxOutputListener listener) {
+            Objects.requireNonNull(listener, "listener");
+            if (overridesListenerMethod(listener, "onStdout", byte[].class)) {
+                addStdoutConsumer(listener::onStdout);
+            }
+            if (overridesListenerMethod(listener, "onStdoutText", String.class)) {
+                addStdoutTextConsumer(listener::onStdoutText);
+            }
+            if (overridesListenerMethod(listener, "onStderr", byte[].class)) {
+                addStderrConsumer(listener::onStderr);
+            }
+            if (overridesListenerMethod(listener, "onStderrText", String.class)) {
+                addStderrTextConsumer(listener::onStderrText);
+            }
+            return this;
+        }
+
+        private static boolean overridesListenerMethod(
+                SandboxOutputListener listener, String methodName, Class<?> parameterType) {
+            try {
+                return listener.getClass().getMethod(methodName, parameterType).getDeclaringClass()
+                        != SandboxOutputListener.class;
+            } catch (ReflectiveOperationException | SecurityException ignored) {
+                return true;
+            }
         }
 
         private static Consumer<byte[]> combineByteConsumers(
@@ -503,6 +677,12 @@ public final class SandboxRequest {
             return this;
         }
 
+        /** Explicitly controls whether the working directory itself is writable. */
+        public Builder workingDirectoryWritable(boolean writable) {
+            policy.workingDirectoryWritable(writable);
+            return this;
+        }
+
         public Builder protect(Path path) {
             policy.protect(path);
             return this;
@@ -533,6 +713,18 @@ public final class SandboxRequest {
             return this;
         }
 
+        /** Requires an explicit minimum isolation level ({@code UNKNOWN} is rejected). */
+        public Builder minimumIsolation(SandboxIsolationLevel level) {
+            policy.minimumIsolation(level);
+            return this;
+        }
+
+        /** Clears any explicit minimum isolation requirement. */
+        public Builder noIsolationRequirement() {
+            policy.noIsolationRequirement();
+            return this;
+        }
+
         public Builder timeout(Duration timeout) {
             policy.timeout(timeout);
             return this;
@@ -548,6 +740,18 @@ public final class SandboxRequest {
             return this;
         }
 
+        /** Clearer alias for {@link #maxCombinedOutputBytes(int)}. */
+        public Builder maxTotalOutputBytes(int bytes) {
+            policy.maxTotalOutputBytes(bytes);
+            return this;
+        }
+
+        /** Disables any shared stdout+stderr byte budget (per-stream caps still apply). */
+        public Builder unlimitedTotalOutput() {
+            policy.unlimitedTotalOutput();
+            return this;
+        }
+
         public Builder outputCallbackMode(OutputCallbackMode mode) {
             policy.outputCallbackMode(mode);
             return this;
@@ -555,6 +759,12 @@ public final class SandboxRequest {
 
         public Builder maxOutputBytes(int maxOutputBytes) {
             policy.maxOutputBytes(maxOutputBytes);
+            return this;
+        }
+
+        /** Clearer alias for {@link #maxOutputBytes(int)}. */
+        public Builder maxBytesPerStream(int bytes) {
+            policy.maxBytesPerStream(bytes);
             return this;
         }
 
@@ -582,6 +792,10 @@ public final class SandboxRequest {
         }
     }
 
+    /**
+     * Compares immutable request configuration fields (policy, command, environment, stdin, and
+     * output decoding settings). Registered callback instances are not compared for equality.
+     */
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -615,9 +829,7 @@ public final class SandboxRequest {
                         stdoutCharset,
                         stderrCharset,
                         stdoutCharsetAuto,
-                        stderrCharsetAuto,
-                        executionEnvironment,
-                        privateTempParent);
+                        stderrCharsetAuto);
         return 31 * result + Arrays.hashCode(standardInput);
     }
 

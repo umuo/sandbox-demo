@@ -33,9 +33,6 @@ import java.util.function.Supplier;
  */
 public final class SandboxClient {
 
-    private static final SandboxExecutionBudget DEFAULT_EXECUTION_BUDGET =
-            SandboxExecutionBudget.bounded(32);
-
     private final Duration cleanupGrace;
     private final SandboxExecutionBudget executionBudget;
     private final SandboxRunner runner;
@@ -43,6 +40,10 @@ public final class SandboxClient {
     private final Supplier<SandboxRuntimeStatus> statusSupplier;
 
     private SandboxClient(Builder builder) {
+        if (builder.windowsHome != null && builder.runner != null) {
+            throw new IllegalStateException(
+                    "windowsProductionHome and custom backend cannot both be configured");
+        }
         this.cleanupGrace = builder.cleanupGrace;
         this.executionBudget = builder.executionBudget;
         SandboxPlatform platform = SandboxPlatform.current();
@@ -62,7 +63,10 @@ public final class SandboxClient {
         }
     }
 
-    /** Creates a client with the setup-free default platform backend. */
+    /**
+     * Creates a client with the setup-free default platform backend sharing {@link
+     * SandboxExecutionBudget#sharedDefault()}.
+     */
     public static SandboxClient create() {
         return builder().build();
     }
@@ -393,7 +397,7 @@ public final class SandboxClient {
     public static final class Builder {
 
         private Duration cleanupGrace = Duration.ofSeconds(2);
-        private SandboxExecutionBudget executionBudget = DEFAULT_EXECUTION_BUDGET;
+        private SandboxExecutionBudget executionBudget = SandboxExecutionBudget.sharedDefault();
         private Path windowsHome;
         private SandboxRunner runner;
         private SandboxCapabilities capabilities;
@@ -427,15 +431,22 @@ public final class SandboxClient {
         /**
          * Selects the opt-in dedicated-account Windows backend at this setup/runtime directory.
          * Ignored on Linux and macOS.
+         *
+         * @deprecated Use {@link #windowsProductionHome(Path)} instead.
          */
+        @Deprecated
         public Builder windowsHome(Path windowsHome) {
             this.windowsHome = Objects.requireNonNull(windowsHome, "windowsHome");
             return this;
         }
 
-        /** Clearer alias for {@link #windowsHome(Path)}. */
+        /**
+         * Selects the opt-in dedicated-account Windows backend at this setup/runtime directory.
+         * Ignored on Linux and macOS. Mutually exclusive with {@link #backend}.
+         */
         public Builder windowsProductionHome(Path windowsHome) {
-            return windowsHome(windowsHome);
+            this.windowsHome = Objects.requireNonNull(windowsHome, "windowsHome");
+            return this;
         }
 
         /**

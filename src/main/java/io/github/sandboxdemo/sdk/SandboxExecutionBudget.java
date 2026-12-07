@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * This is a host admission bound, not proof of native cleanup or a kernel resource limit.
  */
 public final class SandboxExecutionBudget {
+    private static final SandboxExecutionBudget SHARED_DEFAULT = new SandboxExecutionBudget(32);
+
     private final int limit;
     private final AtomicInteger inUse = new AtomicInteger();
 
@@ -21,6 +23,14 @@ public final class SandboxExecutionBudget {
             throw new IllegalArgumentException("execution budget must be positive");
         }
         this.limit = limit;
+    }
+
+    /**
+     * Returns the process-wide (per-classloader) default 32-slot budget shared by {@link
+     * SandboxClient#create()} and builders without an explicit {@code executionBudget(...)}.
+     */
+    public static SandboxExecutionBudget sharedDefault() {
+        return SHARED_DEFAULT;
     }
 
     /** Creates a finite budget; share this same instance across clients in one admission domain. */

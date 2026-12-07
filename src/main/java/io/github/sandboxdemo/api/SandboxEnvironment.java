@@ -15,8 +15,22 @@ public final class SandboxEnvironment {
         this.allowedVariables = Collections.unmodifiableSet(new TreeSet<>(variables));
     }
 
-    public static SandboxEnvironment legacy() {
+    /**
+     * Default host-allowlist environment mode (passes only a small runtime allowlist plus
+     * caller-explicit entries).
+     */
+    public static SandboxEnvironment defaultAllowlist() {
         return new SandboxEnvironment(false, Collections.emptyList(), Collections.emptySet());
+    }
+
+    /**
+     * Legacy alias for {@link #defaultAllowlist()}.
+     *
+     * @deprecated Use {@link #defaultAllowlist()} instead.
+     */
+    @Deprecated
+    public static SandboxEnvironment legacy() {
+        return defaultAllowlist();
     }
 
     /** 所有 PATH 项必须是宿主指定的绝对目录；不会补充宿主 PATH。 */

@@ -50,8 +50,9 @@ io.github.sandboxdemo.sdk
 主要类型：
 
 - `SandboxClient`：Facade，选择当前操作系统的 Strategy 并执行请求。
-- `SandboxRequest`：一次执行的不可变请求；Builder 同时配置命令、策略和环境变量。
-- `SandboxPolicy`：需要复用策略时可单独构建。
+- `SandboxRequest`：一次执行的不可变请求；Builder 可直接从工作目录创建，也可通过 `SandboxRequest.builder(policy, command)` 复用已有 `SandboxPolicy` 并补充每次执行的环境变量、stdin、输出选项和流式回调。
+- `SandboxPolicy`：可独立构建和复用的不可变策略；提供 `strict(...)`、`readOnlyWorkspace(...)`、`writableWorkspace(...)`、`platformDefaults(...)` 等显式预设与 `toBuilder()`。
+- `SandboxOutputOptions` / `SandboxOutputCharset`：结构化分组管理输出限额、截断动作、固定或自动编码（`utf8()` / `fixed(cs)` / `autoDetect(...)`）及流式回调。
 - `SandboxResult`：退出码、timeout、stdout/stderr、截断标志和执行时长。
 - `SandboxRuntime`：运行时健康检查，以及可选 Windows 专用账户后端的安装/升级/卸载。
 - `SandboxCapabilities`：后端支持的读取/网络策略和 enforcement 完整性，用于 Agent 启动时协商能力。
@@ -206,16 +207,19 @@ SandboxResult result = client.execute(next.build());
 现有默认保持 `onOutputLimit(TRUNCATE)`：stdout/stderr 分别保留最多 `maxOutputBytes` 字节，继续排空目标输出。`successful()` 仍仅表示未超时且退出码为零。新 `SandboxResult.completeSuccessful()` 还拒绝截断和输出超限终止；`SandboxCompletion.completeSuccessful()` 在此基础上要求回收已确认。
 
 ```java
-SandboxRequest request = SandboxRequest.builder(workspace, "/bin/sh")
-        .arguments("-c", "printf synthetic-output")
-        .maxOutputBytes(1024 * 1024) // 每个流；既有默认 4 MiB，最大 64 MiB
-        .maxCombinedOutputBytes(1024 * 1024) // 可选共享额度；最大 128 MiB
+SandboxPolicy policy = SandboxPolicy.builder(workspace)
+        .maxBytesPerStream(1024 * 1024)   // 每个流；默认 4 MiB，最大 64 MiB
+        .maxTotalOutputBytes(1024 * 1024) // 可选共享额度；最大 128 MiB
         .onOutputLimit(OutputLimitAction.TERMINATE)
         .outputCallbackMode(OutputCallbackMode.RETAINED)
         .build();
+
+SandboxRequest request = SandboxRequest.builder(policy, "/bin/sh")
+        .arguments("-c", "printf synthetic-output")
+        .build();
 ```
 
-聚合额度默认关闭（getter 为 0）。配置后，两个捕获线程原子共享额度，保留总字节数不会超过配置值；流之间的额度分配由读取到达顺序决定。恰好达到额度不算超限，观察到额外字节时触发。TERMINATE 请求停止目标，执行句柄以 `OUTPUT_LIMIT` 及同名错误码返回；同步结果可检查 `outputLimitTerminated()`。输出停止、超时与取消以首先记录的停止原因作为契约，清理仍受既有宽限约束。回调或宿主清理卡住时，交付可以不含结果，但原因稳定，独立资源快照保留 UNKNOWN/FAILED。
+聚合额度默认关闭（`maxTotalOutputBytes()` 返回空的 `OptionalInt`；旧 `maxCombinedOutputBytes()` 返回 0）。配置后，两个捕获线程原子共享额度，保留总字节数不会超过配置值；流之间的额度分配由读取到达顺序决定。恰好达到额度不算超限，观察到额外字节时触发。TERMINATE 请求停止目标，执行句柄以 `OUTPUT_LIMIT` 及同名错误码返回；同步结果可检查 `outputLimitTerminated()`。输出停止、超时与取消以首先记录的停止原因作为契约，清理仍受既有宽限约束。回调或宿主清理卡住时，交付可以不含结果，但原因稳定，独立资源快照保留 UNKNOWN/FAILED。
 
 回调默认 `RAW`，兼容原文观察语义：TRUNCATE 下可以收到超过保留额度的原文，TERMINATE 下也可能收到触发超限的整块原文。`RETAINED` 将回调限制在各流实际保留的前缀，共享额度同样约束字节回调；文本回调再对这些字节进行解码。超限信号在回调之前记录，因此阻塞回调不会使期限交付等待无界。自动字符集探测使用有限采样；合法 UTF-8 前缀持续以半个字符结束时也不会无限缓存到 EOF。
 
@@ -228,8 +232,8 @@ SandboxRequest request = SandboxRequest.builder(workspace, "/bin/sh")
 ## 中断、超时与实时流式输出
 
 - `SandboxClient.execute` 是同步调用。Agent 可以在自己的受控 Executor 中调用。
-- **实时流式控制台输出**：可在 `SandboxRequest.Builder` 中通过 `.stdoutConsumer(...)`、`.stderrConsumer(...)`、`.stdoutTextConsumer(...)`、`.stderrTextConsumer(...)` 或 `.outputListener(...)` 实时接收进程输出的二进制块或文本块（默认 UTF-8）。
-- 文本回调默认使用 UTF-8。Windows 旧程序输出 GBK/CP936 等本地代码页时，可用 `.outputCharset(Charset.forName("GBK"))` 显式指定，或用 `.outputCharsetAuto()` 按 BOM、严格 UTF-8 校验和 Windows OEM code page 自动回退；也可传入 `.outputCharsetAuto(fallbackCharset)` 固定自动模式的回退编码。
+- **实时流式控制台输出**：可在 `SandboxRequest.Builder` 中通过 `.addStdoutConsumer(...)`、`.addStderrConsumer(...)`、`.addStdoutTextConsumer(...)`、`.addStderrTextConsumer(...)`、`.addOutputListener(...)` 或 `.output(options -> ...)`（分组配置 `SandboxOutputOptions`）实时接收进程输出的二进制块或文本块；`addOutputListener(...)` 会自动只挂接实际重写的方法，避免无谓的字节复制或文本解码。旧无 `add` 前缀方法仍保留为等价累加别名，并对 `null` 参数统一抛出 `NullPointerException`。
+- 文本回调默认使用 `SandboxOutputCharset.utf8()`。Windows 旧程序输出 GBK/CP936 等本地代码页时，可用 `.outputCharset(SandboxOutputCharset.fixed(Charset.forName("GBK")))` 显式指定，或用 `.outputCharset(SandboxOutputCharset.autoDetect())` / `.outputCharset(SandboxOutputCharset.autoDetect(fallbackCharset))` 显式区分固定编码与带回退的自动检测；也可在 `SandboxRequest` 上通过 `stdoutOutputCharset()` / `stderrOutputCharset()` 读取结构化配置。
 - `SandboxResult.stdoutUtf8()`/`stderrUtf8()` 始终保持 UTF-8 语义；需要其他编码时使用 `stdoutText(charset)`/`stderrText(charset)`，需要自动检测时使用 `stdoutTextAuto()`/`stderrTextAuto()`。
 - 可通过 `standardInput(byte[])` 或 `standardInputUtf8(String)` 提供最多 8 MiB 的一次性 stdin；写入完成后 SDK 会关闭 stdin。本 SDK 不提供交互式 TTY。
 - 中断等待线程会触发进程树回收，然后抛出 `InterruptedException`；调用方必须恢复或传播中断语义。
@@ -396,7 +400,7 @@ boolean deliverable = completion.completeSuccessful();
 
 本节 API 为 `jdk1.8` 分支新增，消费示例使用本地构建的 `1.0.0-SNAPSHOT`；已发布的 `0.1.0-alpha.2` 不包含 `SandboxExecutionBudget`，应在发布包含此功能的新版本后再更新生产依赖。
 
-`SandboxExecutionBudget` 位于 `sdk` 包。默认客户端在同一个 SDK class loader 内共享 32 个名额；这是保守的默认配置，不是性能容量承诺。可用 `bounded(n)` 创建显式预算并传入多个客户端，`limit()` / `inUse()` 用于观察限额与当前占用；先观察到空位不构成预约，必须处理实际提交失败。
+`SandboxExecutionBudget` 位于 `sdk` 包。`SandboxClient.create()` 与未显式配置预算的 Builder 共享 `SandboxExecutionBudget.sharedDefault()`（同一 SDK class loader 内共享 32 个名额）；这是保守的默认配置，不是性能容量承诺。可用 `bounded(n)` 创建显式预算并传入多个客户端，`limit()` / `inUse()` 用于观察限额与当前占用；先观察到空位不构成预约，必须处理实际提交失败。注意 `windowsProductionHome(...)` 与自定义 `backend(...)` 互斥，同时设置会在 `build()` 时快速失败。
 
 预算覆盖 `start` 的排队与运行、同步 `execute`，以及 `readiness` / `validate` 的可信预检。达到上限时 `start/execute/validate` 抛出 `EXECUTION_CAPACITY_EXCEEDED`，阶段为 `ADMISSION`；`readiness` 返回同一错误的未就绪结果。拒绝发生在后端能力协商、目录准备和命令/探针启动之前。`start` 的有限队列与 AbortPolicy 要求继续保留，工作池拒绝仍通过完成对象报告 `START_FAILED`。
 
@@ -448,15 +452,13 @@ Linux 使用 PID namespace 边界；Windows 只有在原生 `QueryInformationJob
 
 ## SDK-06：严格目标环境与工作区供应
 
-旧构造器和默认 builder 继续使用 legacy 环境。宿主显式选择严格 preset：
+旧构造器和默认 builder 继续使用 `SandboxEnvironment.defaultAllowlist()`（兼容旧名 `legacy()`）。宿主显式选择严格环境时，可通过 `SandboxEnvironment.strict(...)` 或直接在请求 Builder 上调用 `strictEnvironment(...)` + `allowEnvironmentVariable(name, value)`：
 
 ```java
 SandboxWorkspace workspace = SandboxWorkspace.create(trustedPrivateParent);
-SandboxEnvironment environment = SandboxEnvironment.strict(trustedToolBin)
-        .allowVariable("APP_MODE");
 SandboxRequest request = workspace.request(absoluteTrustedExecutable)
-        .executionEnvironment(environment)
-        .environment("APP_MODE", "synthetic")
+        .strictEnvironment(trustedToolBin)
+        .allowEnvironmentVariable("APP_MODE", "synthetic")
         .build();
 SandboxPolicyReadiness check = client.readiness(request);
 // 准入通过后执行；宿主保留并绑定原始 request。
@@ -485,18 +487,18 @@ Java 8 消费示例：`examples/sdk-consumer/src/main/java/example/SandboxStrict
 
 ```java
 SandboxResourceLimits limits = SandboxResourceLimits.builder()
-        .memoryBytes(96L * 1024 * 1024) // 进程树总提交内存上限，字节
-        .processes(1)                 // 活动进程总数，包含目标根进程
+        .memoryMiB(96) // 进程树总提交内存上限，MiB（也可使用 memoryBytes）
+        .processes(1)  // 活动进程总数，包含目标根进程
         .build();
 SandboxRequest request = SandboxRequest.builder(workspace, trustedExecutable)
         .resourceLimits(limits)
-        .requiredIsolation(SandboxIsolationLevel.OS_PROCESS)
+        .minimumIsolation(SandboxIsolationLevel.OS_PROCESS)
         .build();
 SandboxPolicyReadiness admission = client.readiness(request);
 // !ready 时按 error().code()/phase() 拒绝；不能删除限额后静默重试。
 ```
 
-资源 builder 的 `memoryBytes`、`processes`、`diskBytes` 必须为正数；`cpuTime(Duration)` 要求正的整毫秒、最多 24 小时。未设置的 getter 返回 0，表示本次未请求该维度，不表示后端无限制。旧构造器/默认 builder 继续使用空限制。CPU 字段表示进程树累计 CPU 时间，不等于墙钟 timeout，也不是 CPU 速率百分比；diskBytes 要求覆盖全部可写根及私有 HOME/temp/cache。当前内建后端均拒绝 CPU 和磁盘请求。
+资源 builder 的 `memoryBytes`、`memoryMiB`、`processes`、`diskBytes`、`diskMiB` 必须为正数；`cpuTime(Duration)` 要求正的整毫秒、最多 24 小时。新访问器 `memoryLimitBytes()`、`maxProcesses()`、`cpuTimeLimit()`、`diskLimitBytes()` 返回 `Optional*` 明确表达是否配置（旧基础类型 getter 仍返回 0）。CPU 字段表示进程树累计 CPU 时间，不等于墙钟 timeout，也不是 CPU 速率百分比；diskBytes 要求覆盖全部可写根及私有 HOME/temp/cache。当前内建后端均拒绝 CPU 和磁盘请求。
 
 | 后端 | 逐请求硬内存/进程数 | CPU/磁盘 | 声明的隔离机制 |
 |---|---|---|---|
@@ -505,7 +507,7 @@ SandboxPolicyReadiness admission = client.readiness(request);
 | Windows 默认 token / 专用账户 worker | Job 总提交内存与活动进程数 | 不支持，准入拒绝 | OS_PROCESS |
 | 宿主扩展 runner | 由宿主实际实现并显式声明 | 同左 | 默认 UNKNOWN，需显式声明 |
 
-`UNKNOWN` 作为请求默认值表示不新增隔离机制要求；作为后端值表示未知，不能满足显式要求。OS_PROCESS 指平台进程隔离机制，不保证所有能力维度都为 kernel，也不表示读取、联网或资源维度全部满足。VIRTUAL_MACHINE 要求真正的 VM 后端；四个内建后端都拒绝该要求。VM 声明可以满足 OS_PROCESS 机制要求，但不会自动满足任何资源限制或其他策略。`client.isolationLevel()` 返回后端声明，预检保留本次 `resourceLimits()` / `requiredIsolation()`，宿主仍须绑定原始请求。
+`SandboxIsolationLevel.UNKNOWN` 在后端侧表示机制未知（不能满足显式隔离要求）；请求侧推荐使用 `minimumIsolation(level)`（拒绝传入 `UNKNOWN`）与 `noIsolationRequirement()` 表达“不限制”，并在 `SandboxPolicy.minimumIsolation()` / `SandboxPolicyReadiness.minimumIsolation()` 中以 `Optional` 区分未设置。OS_PROCESS 指平台进程隔离机制，不保证所有能力维度都为 kernel，也不表示读取、联网或资源维度全部满足。VIRTUAL_MACHINE 要求真正的 VM 后端；四个内建后端都拒绝该要求。VM 声明可以满足 OS_PROCESS 机制要求，但不会自动满足任何资源限制或其他策略。`client.isolationLevel()` 返回后端声明，预检保留本次 `resourceLimits()` / `requiredIsolation()`，宿主仍须绑定原始请求。
 
 新增要求在 `execute`、`start`、`readiness/validate` 的准备与目标启动前检查，不支持返回 `POLICY_UNSUPPORTED / ADMISSION`。不能根据旧 FULL、静态 KERNEL 标签、超时或输出额度猜测硬资源保证。旧自定义 runner 默认只接受空限制和无隔离要求；需显式覆盖 `supportsResourceLimits` 与 `isolationLevel`，为请求的资源维度提供 KERNEL 能力声明，并在真正启动前安装强制边界。UNKNOWN/BEST_EFFORT 不能满足硬限制。能力声明是扩展实现的契约，不是 SDK 对外部部署的认证。
 

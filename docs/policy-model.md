@@ -17,15 +17,16 @@ import java.util.concurrent.*;
 ```
 
 ```java
-SandboxRequest request = SandboxRequest.builder(workspace, executable)
-        .arguments(arguments)
+SandboxPolicy policy = SandboxPolicy.strict(workspace)
         .readableRoot(input)
         .writableRoot(output)
         .protect(workspace.resolve(".git"))
-        .readPolicy(ReadPolicy.DECLARED_ONLY)
-        .network(NetworkPolicy.DENY)
         .timeout(Duration.ofSeconds(60))
-        .maxOutputBytes(4 * 1024 * 1024)
+        .maxBytesPerStream(4 * 1024 * 1024)
+        .build();
+
+SandboxRequest request = SandboxRequest.builder(policy, executable)
+        .arguments(arguments)
         .environment("BUILD_MODE", "test")
         .standardInputUtf8("input")
         .build();
@@ -49,19 +50,21 @@ SandboxRequest request = SandboxRequest.builder(workspace, executable)
 
 ### workingDirectory / cwd
 
-目标进程的当前工作目录。Builder 默认同时把它加入 readable roots 和 writable roots，以提供常见的 workspace-write 行为。
+目标进程的当前工作目录。传统 `SandboxPolicy.builder(cwd)` / `SandboxRequest.builder(cwd, executable)` 默认同时把它加入 readable roots 和 writable roots，以提供常见的 workspace-write 行为。
 
-如果项目根必须只读，使用：
+如果项目根必须只读，推荐直接使用显式只读入口 `SandboxPolicy.readOnlyWorkspace(project)`（或跨平台严格基线 `SandboxPolicy.strict(project)`），也可在已有 builder 上调用 `.workingDirectoryWritable(false)` 或 `.readOnlyWorkingDirectory()`：
 
 ```java
-SandboxRequest.builder(project, executable)
-        .readOnlyWorkingDirectory()
+SandboxPolicy policy = SandboxPolicy.readOnlyWorkspace(project)
         .writableRoot(project.resolve("src/test/java"))
+        // ...
+        .build();
+SandboxRequest request = SandboxRequest.builder(policy, executable)
         // ...
         .build();
 ```
 
-`readOnlyWorkingDirectory()` 只撤销 Builder 自动添加的“项目根可写”，不会移除项目根的读取声明。此后可以添加更窄的 writable root；如果不添加，业务路径全部只读，只有 SDK 管理的每次执行私有临时目录可写。
+`readOnlyWorkingDirectory()` / `workingDirectoryWritable(false)` 只移除“项目根可写”，不会移除项目根的读取声明。此后可以添加更窄的 writable root；如果不添加，业务路径全部只读，只有 SDK 管理的每次执行私有临时目录可写。
 
 ### readableRoots
 
@@ -166,9 +169,9 @@ TEMP TMP TMPDIR HOME USERPROFILE XDG_CACHE_HOME
 
 一次执行允许的最长时间，必须为正数且不超过 24 小时。超时后后端终止受监督进程树并返回 `timedOut=true`。
 
-### maxOutputBytes
+### maxOutputBytes / maxBytesPerStream
 
-stdout 和 stderr 各自的最大捕获大小，默认 4 MiB，API 上限 64 MiB。超过后继续排空管道以避免死锁，但只保留上限内的数据，并设置截断标志。
+stdout 和 stderr **各自**的最大捕获大小（通过 `maxBytesPerStream(int)` 或兼容旧名 `maxOutputBytes(int)` 配置），默认 4 MiB，API 上限 64 MiB。如果需要限制 stdout 与 stderr 的共享总预算，可配置 `maxTotalOutputBytes(int)`（上限 128 MiB，读取时通过 `OptionalInt maxTotalOutputBytes()` 判断是否启用）。超过后继续排空管道以避免死锁，或配合 `OutputLimitAction.TERMINATE` 终止目标。
 
 ### allowPathSearch
 
@@ -190,7 +193,7 @@ stdout 和 stderr 各自的最大捕获大小，默认 4 MiB，API 上限 64 MiB
 
 调用前可以通过 `SandboxClient.capabilities()` 协商能力，不要根据操作系统名称猜测。`enforcement()` 明确区分完整执行与带已知平台缺口的执行；Windows 因 Everyone 可写对象和 hard-link 限制返回 `PARTIAL`。`SandboxClient.execute(...)` 也会在调用后端前统一校验 read/network/deletion policy；不支持的组合失败关闭，自定义后端不会收到请求。
 
-Builder 默认值按平台解析：Windows 使用 `ReadPolicy.HOST + NetworkPolicy.ALLOW`，Linux/macOS 使用 `ReadPolicy.DECLARED_ONLY + NetworkPolicy.DENY`。因此默认 Windows 请求不需要额外网络、账户或安装配置。
+传统 `SandboxPolicy.builder(dir)` / `SandboxPolicy.platformDefaults(dir)` 的默认值按平台解析：Windows 使用 `ReadPolicy.HOST + NetworkPolicy.ALLOW`，Linux/macOS 使用 `ReadPolicy.DECLARED_ONLY + NetworkPolicy.DENY`。因此默认 Windows 请求不需要额外网络、账户或安装配置；如果希望无论在哪个操作系统都要求 `DECLARED_ONLY + DENY`（不满足则失败关闭），请使用 `SandboxPolicy.strict(dir)`。
 
 ## Windows 选择性写入示例
 

@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * Immutable, cross-platform sandbox policy.
@@ -91,12 +93,64 @@ public final class SandboxPolicy {
         return new Builder(workingDirectory);
     }
 
+    /**
+     * Cross-platform strict baseline: {@link ReadPolicy#DECLARED_ONLY}, {@link NetworkPolicy#DENY},
+     * and a read-only working directory. Backends that cannot enforce strict read or network
+     * isolation (such as the setup-free Windows default backend) fail closed at admission.
+     */
+    public static Builder strict(Path workingDirectory) {
+        return new Builder(workingDirectory)
+                .readPolicy(ReadPolicy.DECLARED_ONLY)
+                .network(NetworkPolicy.DENY)
+                .workingDirectoryWritable(false);
+    }
+
+    /**
+     * Platform-default read and network policies with the working directory restricted to read-only
+     * (only declared {@code writableRoot} paths and the SDK-managed private temp directory are
+     * writable).
+     */
+    public static Builder readOnlyWorkspace(Path workingDirectory) {
+        return new Builder(workingDirectory).workingDirectoryWritable(false);
+    }
+
+    /**
+     * Platform-default read and network policies with the working directory writable by default.
+     */
+    public static Builder writableWorkspace(Path workingDirectory) {
+        return new Builder(workingDirectory);
+    }
+
+    /**
+     * Explicit alias for {@link #builder(Path)} highlighting that read/network defaults follow the
+     * current platform ({@code DECLARED_ONLY + DENY} on Linux/macOS; {@code HOST + ALLOW} on
+     * Windows).
+     */
+    public static Builder platformDefaults(Path workingDirectory) {
+        return new Builder(workingDirectory);
+    }
+
+    /** Copies all settings of this immutable policy into a new mutable {@link Builder}. */
+    public Builder toBuilder() {
+        return new Builder(this);
+    }
+
     public SandboxResourceLimits resourceLimits() {
         return resourceLimits;
     }
 
     public SandboxIsolationLevel requiredIsolation() {
         return requiredIsolation;
+    }
+
+    /**
+     * Minimum required isolation mechanism, or empty when no isolation mechanism is explicitly
+     * required.
+     */
+    public Optional<SandboxIsolationLevel> minimumIsolation() {
+        return requiredIsolation == SandboxIsolationLevel.UNKNOWN
+                ? Optional.empty()
+                : Optional.of(requiredIsolation);
     }
 
     public Path workingDirectory() {
@@ -132,6 +186,11 @@ public final class SandboxPolicy {
     }
 
     public int maxOutputBytes() {
+        return maxOutputBytes;
+    }
+
+    /** Clearer alias for {@link #maxOutputBytes()}: per-stream retained cap for stdout/stderr. */
+    public int maxBytesPerStream() {
         return maxOutputBytes;
     }
 
@@ -174,8 +233,61 @@ public final class SandboxPolicy {
         return maxCombinedOutputBytes;
     }
 
+    /** Shared stdout+stderr retained cap, or empty when no combined cap is configured. */
+    public OptionalInt maxTotalOutputBytes() {
+        return maxCombinedOutputBytes == 0
+                ? OptionalInt.empty()
+                : OptionalInt.of(maxCombinedOutputBytes);
+    }
+
     public OutputCallbackMode outputCallbackMode() {
         return outputCallbackMode;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
+        if (!(other instanceof SandboxPolicy)) {
+            return false;
+        }
+        SandboxPolicy that = (SandboxPolicy) other;
+        return maxOutputBytes == that.maxOutputBytes
+                && allowPathSearch == that.allowPathSearch
+                && maxCombinedOutputBytes == that.maxCombinedOutputBytes
+                && resourceLimits.equals(that.resourceLimits)
+                && requiredIsolation == that.requiredIsolation
+                && workingDirectory.equals(that.workingDirectory)
+                && readableRoots.equals(that.readableRoots)
+                && writableRoots.equals(that.writableRoots)
+                && protectedPaths.equals(that.protectedPaths)
+                && networkPolicy == that.networkPolicy
+                && readPolicy == that.readPolicy
+                && deletionPolicy == that.deletionPolicy
+                && timeout.equals(that.timeout)
+                && onOutputLimit == that.onOutputLimit
+                && outputCallbackMode == that.outputCallbackMode;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(
+                resourceLimits,
+                requiredIsolation,
+                workingDirectory,
+                readableRoots,
+                writableRoots,
+                protectedPaths,
+                networkPolicy,
+                readPolicy,
+                deletionPolicy,
+                timeout,
+                maxOutputBytes,
+                allowPathSearch,
+                onOutputLimit,
+                maxCombinedOutputBytes,
+                outputCallbackMode);
     }
 
     public static final class Builder {
@@ -200,6 +312,24 @@ public final class SandboxPolicy {
             this.workingDirectory = Objects.requireNonNull(workingDirectory, "workingDirectory");
             this.readableRoots.add(workingDirectory);
             this.writableRoots.add(workingDirectory);
+        }
+
+        private Builder(SandboxPolicy existing) {
+            this.resourceLimits = existing.resourceLimits;
+            this.requiredIsolation = existing.requiredIsolation;
+            this.workingDirectory = existing.workingDirectory;
+            this.readableRoots.addAll(existing.readableRoots);
+            this.writableRoots.addAll(existing.writableRoots);
+            this.protectedPaths.addAll(existing.protectedPaths);
+            this.networkPolicy = existing.networkPolicy;
+            this.readPolicy = existing.readPolicy;
+            this.deletionPolicy = existing.deletionPolicy;
+            this.timeout = existing.timeout;
+            this.maxOutputBytes = existing.maxOutputBytes;
+            this.allowPathSearch = existing.allowPathSearch;
+            this.onOutputLimit = existing.onOutputLimit;
+            this.maxCombinedOutputBytes = existing.maxCombinedOutputBytes;
+            this.outputCallbackMode = existing.outputCallbackMode;
         }
 
         private static NetworkPolicy defaultNetworkPolicy() {
@@ -237,6 +367,30 @@ public final class SandboxPolicy {
             return this;
         }
 
+        /**
+         * Explicitly controls whether the working directory itself is writable. Order-safe when
+         * switching between writable and read-only workspace modes.
+         */
+        public Builder workingDirectoryWritable(boolean writable) {
+            if (!writable) {
+                return readOnlyWorkingDirectory();
+            }
+            Path normalizedWorkingDirectory = normalize(workingDirectory);
+            boolean hasReadable =
+                    readableRoots.stream()
+                            .anyMatch(path -> normalize(path).equals(normalizedWorkingDirectory));
+            if (!hasReadable) {
+                readableRoots.add(normalizedWorkingDirectory);
+            }
+            boolean hasWritable =
+                    writableRoots.stream()
+                            .anyMatch(path -> normalize(path).equals(normalizedWorkingDirectory));
+            if (!hasWritable) {
+                writableRoots.add(normalizedWorkingDirectory);
+            }
+            return this;
+        }
+
         public Builder protect(Path path) {
             protectedPaths.add(Objects.requireNonNull(path, "path"));
             return this;
@@ -271,6 +425,11 @@ public final class SandboxPolicy {
             return this;
         }
 
+        /** Clearer alias for {@link #maxOutputBytes(int)}: per-stream cap for stdout/stderr. */
+        public Builder maxBytesPerStream(int bytes) {
+            return maxOutputBytes(bytes);
+        }
+
         public Builder allowPathSearch(boolean allowPathSearch) {
             this.allowPathSearch = allowPathSearch;
             return this;
@@ -289,6 +448,17 @@ public final class SandboxPolicy {
             return this;
         }
 
+        /** Clearer alias for {@link #maxCombinedOutputBytes(int)}. */
+        public Builder maxTotalOutputBytes(int bytes) {
+            return maxCombinedOutputBytes(bytes);
+        }
+
+        /** Disables any shared stdout+stderr byte budget (per-stream caps still apply). */
+        public Builder unlimitedTotalOutput() {
+            this.maxCombinedOutputBytes = 0;
+            return this;
+        }
+
         public Builder outputCallbackMode(OutputCallbackMode mode) {
             this.outputCallbackMode = Objects.requireNonNull(mode, "mode");
             return this;
@@ -299,8 +469,32 @@ public final class SandboxPolicy {
             return this;
         }
 
+        /**
+         * Sets the required isolation level. Prefer {@link
+         * #minimumIsolation(SandboxIsolationLevel)} or {@link #noIsolationRequirement()} to avoid
+         * overloading {@link SandboxIsolationLevel#UNKNOWN}.
+         */
         public Builder requiredIsolation(SandboxIsolationLevel level) {
             this.requiredIsolation = Objects.requireNonNull(level, "level");
+            return this;
+        }
+
+        /**
+         * Requires an explicit isolation level ({@link SandboxIsolationLevel#UNKNOWN} is rejected).
+         */
+        public Builder minimumIsolation(SandboxIsolationLevel level) {
+            Objects.requireNonNull(level, "level");
+            if (level == SandboxIsolationLevel.UNKNOWN) {
+                throw new IllegalArgumentException(
+                        "minimumIsolation must be an explicit level; use noIsolationRequirement() to clear");
+            }
+            this.requiredIsolation = level;
+            return this;
+        }
+
+        /** Clears any explicit minimum isolation requirement. */
+        public Builder noIsolationRequirement() {
+            this.requiredIsolation = SandboxIsolationLevel.UNKNOWN;
             return this;
         }
 

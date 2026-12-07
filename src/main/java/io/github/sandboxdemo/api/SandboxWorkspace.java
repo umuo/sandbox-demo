@@ -59,6 +59,13 @@ public final class SandboxWorkspace implements AutoCloseable {
         return SandboxRequest.builder(directory, executable).privateTempParent(temporaryParent);
     }
 
+    public synchronized SandboxRequest.Builder request(CommandSpec command) {
+        if (cleanupRequested) {
+            throw new IllegalStateException("workspace cleanup has already been requested");
+        }
+        return SandboxRequest.builder(directory, command).privateTempParent(temporaryParent);
+    }
+
     /** 清理为同步尽力操作，FAILED 可重试；调用前必须确认不再有后台执行使用该目录。 */
     public synchronized SandboxCleanupState cleanup() {
         cleanupRequested = true;
